@@ -1,6 +1,6 @@
 {
   "name": "dsh-agnes-image",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "description": "Agnes image and video generation for DeepSeek Harness: two agent tools, an AI prompt optimizer, and a sidebar panel whose API key is entered in the panel and never shipped in the code.",
   "license": "MIT",
   "author": "SZTMBABY",
@@ -34,7 +34,8 @@
     "screenshots"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=20",
+    "dsh": ">=0.3.0-rc.1"
   },
   "repository": {
     "type": "git",
@@ -60,5 +61,14 @@
         "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
+  },
+  "dependencies": {
+    "undici": "^7.16.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-native-command": "^0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.3.0-rc.1",
+    "@deepseek-ai/schemastery": ">=3.20.0 <4"
   }
 }

@@ -168,6 +168,22 @@ No Agnes API key configured: open the panel Settings tab and save one first (the
 
 这样做是因为插件会被分发和复制。凭据只能存在用户自己的数据目录里，不能随插件源码走。`status` 只回报 `keySource`（`panel` / `none`）与脱敏后的 `keyHint`，从不回显完整 key。
 
+## 站点与代理（1.5.0）
+
+侧边栏「设置」页有两个字段决定请求发往哪里。
+
+| 字段 | 留空表示 | 国际服填法 |
+| - | - | - |
+| `baseUrl` | `https://api.agnes-ai.cn`（国内服） | `https://apihub.agnes-ai.com` |
+| `proxy` | 直连 | 例如 `http://127.0.0.1:8443` |
+
+- 填**站点根**即可。文档里带 `/v1` 的写法同样能识别，尾部斜杠和尾部 `/v1` 会被自动去掉。
+- 四条端点由它拼装：`/v1/images/generations`、`/v1/videos`、`/agnesapi`（视频轮询在**站点根**，没有 `/v1`）、`/v1/chat/completions`。
+- 出口策略是**先直连、连不上再走代理**：每个 baseUrl 先用 3 秒 TCP 探测判断能否直连，结果在进程内缓存，所以国际服不会每次请求都先等一次连接超时。
+- 代理依赖 1.5.0 起随包发布的 `undici`；没装时会明确报错，而不是悄悄忽略你的代理。
+- baseUrl 保存时会校验（loopback、私网、云元数据、`.local`/`.internal`、带凭据的 URL 一律拒绝），因为它决定 API Key 发往哪里。
+- 「设置」页会显示实际端点，以及上一次请求走的是 `direct` 还是 `via proxy`。
+
 ## 数据文件
 
 | 路径 | 内容 |

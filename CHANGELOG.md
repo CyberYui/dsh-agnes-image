@@ -2,7 +2,32 @@
 
 All notable changes to `dsh-agnes-image`. Versions track the plugin's own `version` field (the host half reports it through `GET /api/agnes-image/status`).
 
-## 1.4.2
+## Unreleased
+
+### Fix: the plugin never loaded at all on DSH 0.3.0-rc.x
+
+- **Symptom.** No `Agnes 生图/视频` entry in the sidebar, no `agnes_generate_image` / `agnes_generate_video` tools, and `/api/agnes-image/*` returning 404 — with nothing in the UI to say why. `plugin_manager list_plugins` showed the row as `enabled: true` but `fiberPhase: null`, while every working plugin reports `"active"`: the bundle row was enabled but the plugin fiber never started.
+- **Cause.** `index.js` imports four host packages — `@deepseek-ai/dsh-tools` (`defineTool`), `@deepseek-ai/dsh-llm` (`BlockAssembler`, `createUserMessage`), `@deepseek-ai/dsh-native-command` (`canOpenNativePath` / `openNativeAssociatedPath` / `revealNativePath`) and `@deepseek-ai/schemastery` — but declared none of them. The host only resolves those specifiers for a plugin that lists them in `peerDependencies` (the convention used by dsh-meme, dsh-better-sidebar and dsh-workspace-isolate), so the module import failed and the fiber stayed null. `undici` was the only declared dependency.
+- **Fix.** Added `peerDependencies` (`@deepseek-ai/dsh-tools`, `@deepseek-ai/dsh-llm`, `@deepseek-ai/dsh-native-command` at `^0.3.0-rc.1`, `@deepseek-ai/schemastery` at `>=3.20.0 <4`) and `engines.dsh: ">=0.3.0-rc.1"`. After re-enabling the bundle the row reports `fiberPhase: "active"` and `scripts/dsh-plugin-compat-check.mjs` goes from WARN to PASS (no `@deepseek-ai/*` in `dependencies`, so no dependency shadowing).
+- **Note for anyone running a checkout with `link:`.** Peer dependencies are what makes a linked plugin load; a `file:`/`link:` install that skips peer installation will fail the same silent way.
+
+## 1.5.0
+
+### Base URL and proxy — the only user-facing change in this release
+
+- **The site is configurable.** New `baseUrl` setting (default `https://api.agnes-ai.cn`). Enter the site root; the documented form with a trailing `/v1` is accepted too (`trimBase` strips a trailing slash and a trailing `/v1`):
+  - mainland: `https://api.agnes-ai.cn`
+  - international: `https://apihub.agnes-ai.com`
+
+  All four endpoints are derived from it: `/v1/images/generations`, `/v1/videos`, `/agnesapi` (video polling lives at the **site root**, with no `/v1`), `/v1/chat/completions`.
+- **Optional HTTP proxy.** New `proxy` setting (blank = connect directly). The policy is "direct first, proxy on failure": a 3 s TCP probe decides whether the site is reachable without the proxy, and the result is cached per base URL for the process, so the international site does not pay a connect timeout on every request.
+- **Proxy support needs undici.** New runtime dependency `undici@^7`; it is only imported when a proxy is configured, and a missing install now fails with an explicit message instead of silently falling back.
+- **Endpoint validation.** Saving settings validates the base URL (loopback, private ranges, link-local, cloud metadata, `.local`/`.internal` hosts and URLs carrying credentials are refused) and the proxy (a local proxy is fine; only http/https allowed). Both rules are adapted from dsh-agnes-studio's `http-guard.ts` — the proxy leg legitimately needs to point at `127.0.0.1`, which is why the two checks are separate.
+- **Write-root guard.** The `cwd` accepted by `/generate` and `/generateVideo` is no longer trusted verbatim: the final directory must sit inside home, DSH_HOME, a registered workspace or the explicitly configured `outputDir`, otherwise the write is refused.
+- **Visible status.** `status` now returns `baseUrl`, `proxy` (password masked), `proxyActive` (whether the last call actually used the proxy) and the four effective endpoint URLs; the Settings tab shows the current route.
+- **Errors carry context.** Network failures now include the base URL and the route taken (`direct` / `proxy http://…`).
+
+## 1.4.2## 1.4.2
 
 - **The README leads with what you get.** Both language versions open with the pitch — 4K stills, 4–12 s 720P video on Agnes's free queue, a one-click prompt optimizer — followed by the install command and a demo animation, instead of making the reader scroll through the file table first.
 - **`screenshots/demo.gif`.** Five real panel frames (Images → Videos → Image library → Video library → Settings) at 1100×596, 308 KB, so the first thing a visitor sees is the panel working rather than a static screenshot table.

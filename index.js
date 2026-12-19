@@ -16,6 +16,7 @@
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { homedir } from 'node:os'
+import net from 'node:net'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 // The `dsh` optimizer backend runs one auxiliary call through the harness' own
@@ -37,7 +38,129 @@ export const name = 'agnes-image'
  */
 export const inject = ['tools', 'connection']
 
-const API_URL = 'https://api.agnes-ai.cn/v1/images/generations'
+/**
+ * Agnes serves the same four paths on both sites, only the host differs:
+ * images / video-create / chat live under `/v1`, while video polling sits at
+ * the SITE ROOT (`/agnesapi`, no `/v1`) — getting that wrong is a 404, not a
+ * 400. `baseUrl` therefore holds the site root; `trimBase` also accepts a
+ * value that already ends in `/v1` so both documented spellings work.
+ */
+const DEFAULT_BASE_URL = 'https://api.agnes-ai.cn'
+const ENDPOINTS = {
+  image: '/v1/images/generations',
+  videoCreate: '/v1/videos',
+  videoQuery: '/agnesapi',
+  chat: '/v1/chat/completions',
+}
+const trimBase = (value) => {
+  let base = String(value ?? '').trim()
+  if (base === '') base = DEFAULT_BASE_URL
+  base = base.replace(/\/+$/, '')
+  if (/\/v1$/i.test(base)) base = base.slice(0, -3)
+  return base
+}
+const endpoint = (baseUrl, key) => `${trimBase(baseUrl)}${ENDPOINTS[key]}`
+
+/** `http://u:p@host:8443` -> `http://u:***@host:8443` (panel + logs never echo a secret). */
+function redactProxy(value) {
+  const text = String(value ?? '')
+  if (text === '') return ''
+  return text.replace(/\/\/([^/@:]+):([^/@]*)@/, (_m, user) => `//${user}:***@`)
+}
+
+const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/
+
+/**
+ * Base URL guard. Strict on purpose: the base URL decides where the API key is
+ * sent, so loopback, private ranges, link-local, cloud metadata, .local and
+ * .internal hosts and URLs carrying credentials are all refused.
+ *
+ * Adapted from dsh-agnes-studio's http-guard.ts `checkOutboundUrl`, split in
+ * two because the proxy leg legitimately needs loopback (127.0.0.1:8443).
+ */
+export function checkPublicHttpUrl(raw) {
+  let url
+  try {
+    url = new URL(String(raw ?? '').trim())
+  } catch {
+    return { ok: false, reason: 'not a valid URL' }
+  }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+    return { ok: false, reason: 'only http:// and https:// are supported' }
+  }
+  if (url.username !== '' || url.password !== '') {
+    return { ok: false, reason: 'credentials must not be embedded in the URL' }
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return { ok: false, reason: `${host} is a local-only hostname` }
+  }
+  if (host === 'metadata' || host === 'metadata.google.internal' || host === 'instance-data') {
+    return { ok: false, reason: 'cloud metadata hosts are not allowed' }
+  }
+  if (host.endsWith('.metadata.azure.internal') || host === 'kubernetes.default.svc') {
+    return { ok: false, reason: 'cloud metadata hosts are not allowed' }
+  }
+  if (IPV4_RE.test(host)) {
+    const parts = host.split('.').map(Number)
+    const [a, b] = parts
+    if (a === 0 || a === 10 || a === 127) return { ok: false, reason: `${host} is loopback or private` }
+    if (a === 169 && b === 254) return { ok: false, reason: `${host} is link-local` }
+    if (a === 172 && b >= 16 && b <= 31) return { ok: false, reason: `${host} is private` }
+    if (a === 192 && b === 168) return { ok: false, reason: `${host} is private` }
+    if (a === 100 && b >= 64 && b <= 127) return { ok: false, reason: `${host} is carrier-grade NAT` }
+    if (a >= 224) return { ok: false, reason: `${host} is multicast or reserved` }
+  }
+  if (host === '::1' || /^(fc|fd)/.test(host) || host.startsWith('fe80')) {
+    return { ok: false, reason: `${host} is loopback or link-local` }
+  }
+  return { ok: true, reason: '' }
+}
+
+/**
+ * Proxy guard, deliberately looser: a local proxy is the normal setup, so
+ * loopback, private hosts, .local names and user:pass credentials are fine.
+ */
+export function checkProxyUrl(raw) {
+  if (String(raw ?? '').trim() === '') return { ok: true, reason: '' }
+  let url
+  try {
+    url = new URL(String(raw).trim())
+  } catch {
+    return { ok: false, reason: 'not a valid URL' }
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return { ok: false, reason: 'only http:// and https:// proxies are supported' }
+  }
+  return { ok: true, reason: '' }
+}
+
+/**
+ * Resolve `segments` under `root` and refuse anything that escapes it
+ * (absolute segments, `..`, NUL). Returns null when the result is unsafe.
+ */
+export function containedPath(root, ...segments) {
+  const base = resolvePath(root)
+  for (const segment of segments) {
+    const text = String(segment ?? '')
+    if (text === '' || text === '.' || text === '..' || text.includes('\0')) return null
+    if (text.includes('/') || text.includes('\\')) return null
+  }
+  const target = resolvePath(base, ...segments)
+  if (target === base) return target
+  if (target.startsWith(base + pathSep())) return target
+  return null
+}
+
+const pathSep = () => (process.platform === 'win32' ? '\\' : '/')
+
+/** True when `target` is `root` or sits underneath it (case-insensitive on win32). */
+function isInside(root, target) {
+  const base = resolvePath(root)
+  const goal = resolvePath(target)
+  const fold = (value) => (process.platform === 'win32' ? value.toLowerCase() : value)
+  return fold(goal) === fold(base) || fold(goal).startsWith(fold(base) + pathSep())
+}
 const ROUTE = '/api/agnes-image'
 const SIZES = ['1K', '2K', '3K', '4K']
 const RATIOS = ['1:1', '3:4', '4:3', '16:9', '9:16', '2:3', '3:2', '21:9']
@@ -52,10 +175,8 @@ const EXT_BY_TYPE = {
 }
 
 // --------------------------------------------------------------- video API --
-// Create lives under /v1, but the polling endpoint is at the SITE ROOT
-// (/agnesapi, no /v1) — getting that wrong is a 404, not a 400.
-const VIDEO_CREATE_URL = 'https://api.agnes-ai.cn/v1/videos'
-const VIDEO_QUERY_URL = 'https://api.agnes-ai.cn/agnesapi'
+// Video create/query URLs are built from `baseUrl` (see ENDPOINTS above):
+// create under /v1, polling at the site root — a 404, not a 400, if confused.
 const VIDEO_DIR = 'agnes-videos'
 const VIDEO_MODES = ['text', 'keyframe', 'reference']
 const VIDEO_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9']
@@ -85,7 +206,7 @@ const MEDIA_MIME = {
 // Agnes text model (agnes-3.0-flash) over Chat Completions; `dsh` runs the same
 // request through whatever model this profile is configured to use, so it costs
 // nothing extra and needs no extra key.
-const CHAT_URL = 'https://api.agnes-ai.cn/v1/chat/completions'
+// The optimizer posts to `endpoint(baseUrl, 'chat')`.
 const OPTIMIZE_BACKENDS = ['agnes', 'dsh']
 const OPTIMIZE_MAX_CHARS = 1200
 const OPTIMIZE_MAX_INPUT = 4000
@@ -142,6 +263,10 @@ export const Config = z.object({
   optimizeModel: z.string().default('agnes-3.0-flash'),
   optimizeMaxTokens: z.number().default(900),
   optimizeTimeoutMs: z.number().default(120000),
+  // Site root (or an API prefix ending in /v1) plus an optional HTTP proxy.
+  // Empty proxy = connect directly; the international site needs one from CN.
+  baseUrl: z.string().default(DEFAULT_BASE_URL),
+  proxy: z.string().default(''),
 })
 
 const pad = (n) => String(n).padStart(2, '0')
@@ -223,6 +348,8 @@ export function apply(ctx, config) {
       optimizeModel: String(pick(settings, 'optimizeModel') || 'agnes-3.0-flash'),
       optimizeMaxTokens: Math.max(64, Number(pick(settings, 'optimizeMaxTokens')) || 900),
       optimizeTimeoutMs: Number(pick(settings, 'optimizeTimeoutMs')) || 120000,
+      baseUrl: trimBase(pick(settings, 'baseUrl')),
+      proxy: String(pick(settings, 'proxy') ?? '').trim(),
     }
   }
 
@@ -231,6 +358,98 @@ export function apply(ctx, config) {
     // nothing works until the user saves a key in the Settings tab.
     const panelKey = typeof settings.apiKey === 'string' ? settings.apiKey.trim() : ''
     return panelKey !== '' ? { value: panelKey, source: 'panel' } : { value: '', source: 'none' }
+  }
+
+  // ------------------------------------------------------------ outbound net --
+  /**
+   * Per base URL, whether direct connections have already failed. Caching it
+   * keeps later calls on the proxy instead of paying the connect timeout again
+   * — otherwise the international site would cost ~12s on every single call.
+   */
+  const proxyHint = new Map()
+  let undiciPromise = null
+  const dispatcherCache = new Map()
+
+  async function loadUndici() {
+    if (undiciPromise === null) {
+      undiciPromise = import('undici').catch((cause) => {
+        undiciPromise = null
+        throw new Error(
+          `a proxy is configured but undici is not installed — run \`npm install\` in the plugin folder (${cause?.message ?? cause})`,
+        )
+      })
+    }
+    return undiciPromise
+  }
+
+  async function dispatcherFor(eff) {
+    if (eff.proxy === '') return undefined
+    if (dispatcherCache.has(eff.proxy)) return dispatcherCache.get(eff.proxy)
+    const { ProxyAgent } = await loadUndici()
+    const agent = new ProxyAgent(eff.proxy)
+    dispatcherCache.set(eff.proxy, agent)
+    return agent
+  }
+
+  /** Cheap TCP probe: "can this host be reached without the proxy?" */
+  function probeDirect(baseUrl, ms = 3000) {
+    let url
+    try {
+      url = new URL(baseUrl)
+    } catch {
+      return Promise.resolve(false)
+    }
+    const port = url.port || (url.protocol === 'https:' ? 443 : 80)
+    return new Promise((resolveProbe) => {
+      const socket = net.connect({ host: url.hostname, port, timeout: ms })
+      let settled = false
+      const finish = (ok) => {
+        if (settled) return
+        settled = true
+        socket.destroy()
+        resolveProbe(ok)
+      }
+      socket.once('connect', () => finish(true))
+      socket.once('timeout', () => finish(false))
+      socket.once('error', () => finish(false))
+    })
+  }
+
+  function isConnectFailure(error) {
+    if (error?.name === 'AbortError') return false
+    if (error?.name === 'TimeoutError') return true
+    return /fetch failed|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|ECONNRESET|socket hang up|other side closed/i.test(
+      String(error?.message ?? ''),
+    )
+  }
+
+  /**
+   * Direct first, proxy on failure. A failed probe skips the direct attempt
+   * entirely, so the international site does not pay a connect timeout per
+   * request; the probe result is cached per base URL for the process.
+   */
+  async function apiFetch(url, init, eff, timeoutMs) {
+    const build = () => {
+      const timeout = AbortSignal.timeout(Math.max(1000, timeoutMs))
+      return init?.signal
+        ? { ...init, signal: AbortSignal.any([init.signal, timeout]) }
+        : { ...init, signal: timeout }
+    }
+    if (eff.proxy !== '' && !proxyHint.has(eff.baseUrl)) {
+      proxyHint.set(eff.baseUrl, !(await probeDirect(eff.baseUrl)))
+    }
+    if (proxyHint.get(eff.baseUrl) !== true) {
+      try {
+        const response = await fetch(url, build())
+        return { response, via: 'direct' }
+      } catch (error) {
+        if (eff.proxy === '' || !isConnectFailure(error)) throw error
+        proxyHint.set(eff.baseUrl, true)
+      }
+    }
+    const dispatcher = await dispatcherFor(eff)
+    const response = await fetch(url, dispatcher ? { ...build(), dispatcher } : build())
+    return { response, via: dispatcher ? `proxy ${eff.proxy}` : 'direct' }
   }
 
   async function status() {
@@ -272,7 +491,19 @@ export function apply(ctx, config) {
       llmAvailable: llmService() !== undefined,
       llmRoute: llmSelection(),
       dataDir: dataDir(),
-      version: '1.4.2',
+      baseUrl: eff.baseUrl,
+      proxy: redactProxy(eff.proxy),
+      proxyConfigured: eff.proxy !== '',
+      // Whether the last outbound call actually needed the proxy, so the panel
+      // can show "direct" vs "via proxy" instead of leaving the user guessing.
+      proxyActive: proxyHint.get(eff.baseUrl) === true,
+      endpoints: {
+        image: endpoint(eff.baseUrl, 'image'),
+        videoCreate: endpoint(eff.baseUrl, 'videoCreate'),
+        videoQuery: endpoint(eff.baseUrl, 'videoQuery'),
+        chat: endpoint(eff.baseUrl, 'chat'),
+      },
+      version: '1.5.0',
     }
   }
 
@@ -295,9 +526,21 @@ export function apply(ctx, config) {
       'videoSeconds',
       'optimizeBackend',
       'optimizeModel',
+      'baseUrl',
+      'proxy',
     ]) {
       const value = body?.[key]
       if (typeof value === 'string') next[key] = value.trim()
+    }
+    // The base URL decides where the API key is sent, so it is validated before
+    // it is persisted — a typo here would otherwise only surface as a 401 later.
+    if (typeof next.baseUrl === 'string' && next.baseUrl !== '') {
+      const verdict = checkPublicHttpUrl(next.baseUrl)
+      if (!verdict.ok) throw new Error(`baseUrl 不合法：${verdict.reason}（填站点根，例如 https://apihub.agnes-ai.com）`)
+    }
+    if (typeof next.proxy === 'string' && next.proxy !== '') {
+      const verdict = checkProxyUrl(next.proxy)
+      if (!verdict.ok) throw new Error(`proxy 不合法：${verdict.reason}`)
     }
     for (const key of [
       'videoTimeoutMs',
@@ -332,6 +575,35 @@ export function apply(ctx, config) {
     return isAbsolute(outputDir) ? outputDir : resolvePath(cwd, outputDir)
   }
 
+  /**
+   * Loose write-root guard: home, DSH_HOME, every registered workspace and the
+   * user's own `outputDir` are all writable. A crafted `/generate` body used to
+   * be able to name any directory (`cwd` was trusted verbatim), so the final
+   * directory is now checked against that list.
+   */
+  function writeRoots(eff) {
+    const roots = [homedir(), home()]
+    if (eff.outputDir !== '' && isAbsolute(eff.outputDir)) roots.push(eff.outputDir)
+    try {
+      const registry = ctx.get('workspaces')
+      const list = typeof registry?.list === 'function' ? registry.list() : []
+      for (const item of Array.isArray(list) ? list : []) {
+        const dir = item?.path ?? item?.root ?? item?.cwd
+        if (typeof dir === 'string' && isAbsolute(dir)) roots.push(dir)
+      }
+    } catch (error) {
+      warn('workspace registry unavailable; falling back to home + DSH_HOME:', error?.message ?? error)
+    }
+    return roots
+  }
+
+  function assertWriteRoot(dir, eff) {
+    if (writeRoots(eff).some((root) => isInside(root, dir))) return dir
+    throw new Error(
+      `refusing to write outside the allowed roots (home, DSH_HOME, registered workspaces, outputDir): ${dir}`,
+    )
+  }
+
   const normalizeSize = (value) => {
     const size = String(value ?? '').trim().toUpperCase()
     return size === '' ? '2K' : size
@@ -359,27 +631,32 @@ export function apply(ctx, config) {
     }
     if (images.length > 0) body.extra_body.image = images
 
-    const timeout = AbortSignal.timeout(Math.max(1000, eff.timeoutMs))
-    const composed = signal ? AbortSignal.any([signal, timeout]) : timeout
     let response
+    let via = 'direct'
     try {
-      response = await fetch(API_URL, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${key}`,
+      const sent = await apiFetch(
+        endpoint(eff.baseUrl, 'image'),
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${key}`,
+          },
+          body: JSON.stringify(body),
         },
-        body: JSON.stringify(body),
-        signal: composed,
-      })
+        eff,
+        eff.timeoutMs,
+      )
+      response = sent.response
+      via = sent.via
     } catch (error) {
       const name = error?.name
       if (name === 'TimeoutError' || name === 'AbortError') {
         throw new Error(
-          `Agnes request aborted after ${Math.round(eff.timeoutMs / 1000)}s (timeout or cancellation)`,
+          `Agnes request aborted after ${Math.round(eff.timeoutMs / 1000)}s (timeout or cancellation) via ${via}`,
         )
       }
-      throw new Error(`Agnes request failed: ${error?.message ?? String(error)}`)
+      throw new Error(`Agnes request failed (${eff.baseUrl} ${via}): ${error?.message ?? String(error)}`)
     }
 
     const text = await response.text()
@@ -403,9 +680,9 @@ export function apply(ctx, config) {
   }
 
   async function fetchBytes(url, eff, signal) {
-    const timeout = AbortSignal.timeout(Math.max(1000, eff.timeoutMs))
-    const composed = signal ? AbortSignal.any([signal, timeout]) : timeout
-    const response = await fetch(url, { signal: composed })
+    // The image CDN is usually reachable directly even when the API is not, so
+    // this goes through the same direct-then-proxy path instead of hardcoding.
+    const { response } = await apiFetch(url, { signal }, eff, eff.timeoutMs)
     if (!response.ok) throw new Error(`image download failed HTTP ${response.status}`)
     const type = (response.headers.get('content-type') ?? 'image/png').split(';')[0].trim().toLowerCase()
     return { bytes: Buffer.from(await response.arrayBuffer()), type }
@@ -468,7 +745,7 @@ export function apply(ctx, config) {
     const ratioValue = normalizeRatio(ratio ?? eff.ratio)
     const wanted = Math.min(Math.max(1, Math.round(Number(count) || 1)), MAX_COUNT)
     const references = normalizeImages(images)
-    const baseDir = resolveBaseDir(eff.outputDir, sessionCwd(sessionId, cwd))
+    const baseDir = assertWriteRoot(resolveBaseDir(eff.outputDir, sessionCwd(sessionId, cwd)), eff)
 
     const created = []
     let attempts = 0
@@ -712,18 +989,21 @@ export function apply(ctx, config) {
     const attempts = eff.videoQueueRetries
     let last = null
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      const timeout = AbortSignal.timeout(Math.max(1000, eff.timeoutMs))
-      const composed = signal ? AbortSignal.any([signal, timeout]) : timeout
       let response
       try {
-        response = await fetch(VIDEO_CREATE_URL, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-          body: JSON.stringify(payload),
-          signal: composed,
-        })
+        const sent = await apiFetch(
+          endpoint(eff.baseUrl, 'videoCreate'),
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+            body: JSON.stringify(payload),
+          },
+          eff,
+          eff.timeoutMs,
+        )
+        response = sent.response
       } catch (error) {
-        throw new Error(`Agnes video request failed: ${error?.message ?? String(error)}`)
+        throw new Error(`Agnes video request failed (${eff.baseUrl}): ${error?.message ?? String(error)}`)
       }
       const text = await response.text()
       let json = null
@@ -753,19 +1033,15 @@ export function apply(ctx, config) {
     throw new Error(`Agnes video HTTP ${last?.status}: ${detail}${hint}`)
   }
 
-  async function queryVideo({ key, model, videoId, signal }) {
-    const target = new URL(VIDEO_QUERY_URL)
+  async function queryVideo({ key, eff, model, videoId, signal }) {
+    const target = new URL(endpoint(eff.baseUrl, 'videoQuery'))
     target.searchParams.set('video_id', videoId)
     // Required for keyframe/reference jobs; accepted for text jobs too.
     target.searchParams.set('model_name', model)
-    const timeout = AbortSignal.timeout(60000)
-    const composed = signal ? AbortSignal.any([signal, timeout]) : timeout
     let response
     try {
-      response = await fetch(target, {
-        headers: { authorization: `Bearer ${key}` },
-        signal: composed,
-      })
+      const sent = await apiFetch(target, { headers: { authorization: `Bearer ${key}` } }, eff, 60000)
+      response = sent.response
     } catch (error) {
       if (signal?.aborted) throw new Error('Agnes video request aborted (cancelled)')
       const wrapped = new Error(`Agnes video query failed: ${error?.message ?? String(error)}`)
@@ -798,7 +1074,7 @@ export function apply(ctx, config) {
     while (Date.now() < deadline) {
       await sleep(eff.videoPollMs, signal)
       try {
-        snapshot = await queryVideo({ key, model: eff.videoModel, videoId, signal })
+        snapshot = await queryVideo({ key, eff, model: eff.videoModel, videoId, signal })
       } catch (error) {
         // A busy/rate-limited poll is not a failed render: keep waiting.
         if (error?.retriable && Date.now() < deadline) {
@@ -819,9 +1095,9 @@ export function apply(ctx, config) {
   }
 
   async function downloadVideo(url, eff, signal) {
-    const timeout = AbortSignal.timeout(Math.max(60000, eff.timeoutMs))
-    const composed = signal ? AbortSignal.any([signal, timeout]) : timeout
-    const response = await fetch(url, { signal: composed })
+    // Same direct-then-proxy path as the API calls: the CDN is normally
+    // reachable directly, but a blocked network should not strand the render.
+    const { response } = await apiFetch(url, { signal }, eff, Math.max(60000, eff.timeoutMs))
     if (!response.ok) throw new Error(`video download failed HTTP ${response.status}`)
     return Buffer.from(await response.arrayBuffer())
   }
@@ -968,26 +1244,29 @@ export function apply(ctx, config) {
     const attempts = 3
     let last = null
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      const timeout = AbortSignal.timeout(Math.max(1000, eff.optimizeTimeoutMs))
-      const composed = signal ? AbortSignal.any([signal, timeout]) : timeout
       let response
       try {
-        response = await fetch(CHAT_URL, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-          body: JSON.stringify({
-            model: eff.optimizeModel,
-            messages: [
-              { role: 'system', content: optimizeSystem(kind, seconds) },
-              { role: 'user', content: prompt },
-            ],
-            temperature: 0.7,
-            max_tokens: eff.optimizeMaxTokens,
-          }),
-          signal: composed,
-        })
+        const sent = await apiFetch(
+          endpoint(eff.baseUrl, 'chat'),
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+            body: JSON.stringify({
+              model: eff.optimizeModel,
+              messages: [
+                { role: 'system', content: optimizeSystem(kind, seconds) },
+                { role: 'user', content: prompt },
+              ],
+              temperature: 0.7,
+              max_tokens: eff.optimizeMaxTokens,
+            }),
+          },
+          eff,
+          eff.optimizeTimeoutMs,
+        )
+        response = sent.response
       } catch (error) {
-        throw new Error(`Agnes optimize request failed: ${error?.message ?? String(error)}`)
+        throw new Error(`Agnes optimize request failed (${eff.baseUrl}): ${error?.message ?? String(error)}`)
       }
       const raw = await response.text()
       let body = null
@@ -1127,7 +1406,7 @@ export function apply(ctx, config) {
     const eff = effective(settings)
     const key = await resolveKeyOrThrow(settings)
     const cwd = sessionCwd(args.sessionId, args.cwd)
-    const baseDir = resolveBaseDir(eff.outputDir, cwd)
+    const baseDir = assertWriteRoot(resolveBaseDir(eff.outputDir, cwd), eff)
     const { payload } = await buildVideoPayload({ eff, ...args, cwd })
     const created = await callVideoCreate({ key: key.value, eff, payload, signal: args.signal })
     const videoId = String(created.task?.video_id ?? created.task?.id ?? '')
@@ -1227,6 +1506,7 @@ export function apply(ctx, config) {
     try {
       snapshot = await queryVideo({
         key: key.value,
+        eff,
         model: task.model || eff.videoModel,
         videoId,
       })

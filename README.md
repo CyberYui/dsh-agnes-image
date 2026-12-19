@@ -157,6 +157,22 @@ The only source is the key saved in the panel's Settings tab, written to `%DSH_H
 
 The reasoning: plugins get distributed and copied around, so a credential may only ever live in the user's own data directory, never inside plugin source. `status` reports just `keySource` (`panel` / `none`) and a masked `keyHint` holding the first six and last four characters. It never reports the full key.
 
+## Site and proxy (1.5.0)
+
+Two settings in the panel's Settings tab decide where requests go.
+
+| Setting | Blank means | International value |
+| - | - | - |
+| `baseUrl` | `https://api.agnes-ai.cn` (mainland) | `https://apihub.agnes-ai.com` |
+| `proxy` | connect directly | e.g. `http://127.0.0.1:8443` |
+
+- Enter the **site root**. The documented form with a trailing `/v1` also works — it is stripped automatically.
+- All four endpoints are derived from it: `/v1/images/generations`, `/v1/videos`, `/agnesapi` (video polling sits at the site root, without `/v1`), `/v1/chat/completions`.
+- Routing is **direct first, proxy on failure**. A 3-second TCP probe decides whether the site is reachable without the proxy and the answer is cached per base URL, so an unreachable site does not cost a connect timeout on every request.
+- Proxy support needs the `undici` dependency that ships with 1.5.0. Without it the plugin says so instead of silently ignoring your proxy.
+- The base URL is validated on save (loopback, private ranges, cloud metadata, `.local`/`.internal` and URLs with embedded credentials are refused), because it decides where the API key is sent.
+- The Settings tab shows the effective endpoint and whether the last call went `direct` or `via proxy`.
+
 ## Data files
 
 | Path | Contents |

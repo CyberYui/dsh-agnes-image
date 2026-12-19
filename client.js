@@ -169,6 +169,16 @@ window.__ModuleLoader__.load({
         'settings.outputDir': '输出目录（留空 = 当前会话工作区）',
         'settings.current': '当前密钥来源：{source} {hint}',
         'settings.dataDir': '数据目录：{dir}',
+'settings.baseUrl': 'API 站点（Base URL）',
+'settings.baseUrlPlaceholder': 'https://apihub.agnes-ai.com',
+'settings.baseUrlHint': '国内服留空用默认；国际服填 https://apihub.agnes-ai.com，也接受带 /v1 的写法。',
+'settings.proxy': 'HTTP 代理（留空 = 直连）',
+'settings.proxyPlaceholder': 'http://127.0.0.1:8443',
+'settings.proxyHint': '直连失败会自动改走代理；国际服在国内网络下必须填。',
+'settings.route': '当前出口：{route}',
+'settings.endpoints': '实际请求地址：{image}',
+'settings.proxyActive': '已走代理',
+'settings.proxyDirect': '直连',
         'notice.done': '生成完成，已保存到工作区。',
         'notice.inserted': '已插入输入框，检查后发送即可。',
         'notice.copied': '路径已复制。',
@@ -270,6 +280,16 @@ window.__ModuleLoader__.load({
         'settings.outputDir': 'Output directory (blank = session workspace)',
         'settings.current': 'Active key source: {source} {hint}',
         'settings.dataDir': 'Data directory: {dir}',
+'settings.baseUrl': 'API site (Base URL)',
+'settings.baseUrlPlaceholder': 'https://apihub.agnes-ai.com',
+'settings.baseUrlHint': 'Blank keeps the mainland default; the international site is https://apihub.agnes-ai.com and a trailing /v1 is also accepted.',
+'settings.proxy': 'HTTP proxy (blank = direct)',
+'settings.proxyPlaceholder': 'http://127.0.0.1:8443',
+'settings.proxyHint': 'Direct is tried first and a connect failure falls back to the proxy; required from a CN network.',
+'settings.route': 'Current route: {route}',
+'settings.endpoints': 'Effective endpoint: {image}',
+'settings.proxyActive': 'via proxy',
+'settings.proxyDirect': 'direct',
         'notice.done': 'Done — saved into the workspace.',
         'notice.inserted': 'Inserted into the composer; review and send.',
         'notice.copied': 'Path copied.',
@@ -995,6 +1015,8 @@ window.__ModuleLoader__.load({
       const [defaultSize, setDefaultSize] = useState('')
       const [defaultRatio, setDefaultRatio] = useState('')
       const [outputDir, setOutputDir] = useState('')
+const [baseUrl, setBaseUrl] = useState('')
+const [proxy, setProxy] = useState('')
       const [saving, setSaving] = useState(false)
       const [galleryLoading, setGalleryLoading] = useState(false)
       const [videoPrompt, setVideoPrompt] = useState('')
@@ -1049,6 +1071,8 @@ window.__ModuleLoader__.load({
         setDefaultSize((prev) => (prev === '' ? payload.size ?? prev : prev))
         setDefaultRatio((prev) => (prev === '' ? payload.ratio ?? prev : prev))
         setOutputDir((prev) => (prev === '' ? payload.outputDir ?? prev : prev))
+        setBaseUrl((prev) => (prev === '' ? payload.baseUrl ?? prev : prev))
+        setProxy((prev) => (prev === '' ? payload.proxy ?? prev : prev))
         if (!seeded.current) {
           seeded.current = true
           setSize(payload.size ?? '')
@@ -1385,6 +1409,8 @@ window.__ModuleLoader__.load({
               size: defaultSize,
               ratio: defaultRatio,
               outputDir,
+              baseUrl,
+              ...(String(proxy).includes('***') ? {} : { proxy }),
             }),
           )
           setKeyInput('')
@@ -1874,6 +1900,50 @@ window.__ModuleLoader__.load({
               h('div', { style: S.label }, tt('settings.outputDir')),
               h('input', { style: S.input, value: outputDir, onChange: (event) => setOutputDir(event.target.value) }),
             ),
+            h(
+              'div',
+              { style: S.col },
+              h('div', { style: S.label }, tt('settings.baseUrl')),
+              h('input', {
+                style: S.input,
+                value: baseUrl,
+                placeholder: tt('settings.baseUrlPlaceholder'),
+                onChange: (event) => setBaseUrl(event.target.value),
+              }),
+              h('div', { style: S.mono }, tt('settings.baseUrlHint')),
+            ),
+            h(
+              'div',
+              { style: S.col },
+              h('div', { style: S.label }, tt('settings.proxy')),
+              h('input', {
+                style: S.input,
+                value: proxy,
+                placeholder: tt('settings.proxyPlaceholder'),
+                onChange: (event) => setProxy(event.target.value),
+              }),
+              h('div', { style: S.mono }, tt('settings.proxyHint')),
+            ),
+            status?.endpoints
+              ? h(
+                  'div',
+                  { style: S.col },
+                  h('div', { style: S.mono }, tt('settings.endpoints').replace('{image}', status.endpoints.image)),
+                  h(
+                    'div',
+                    { style: S.row },
+                    h(
+                      'span',
+                      { style: S.mono },
+                      tt('settings.route').replace(
+                        '{route}',
+                        status.proxyActive ? tt('settings.proxyActive') : tt('settings.proxyDirect'),
+                      ),
+                    ),
+                    status.proxy ? h('span', { style: S.label }, status.proxy) : null,
+                  ),
+                )
+              : null,
           ),
           h('div', { style: S.mono }, tt('settings.dataDir').replace('{dir}', status?.dataDir ?? '')),
         )
